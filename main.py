@@ -55,7 +55,7 @@ def answer_cb(cb_id):
 
 def session(chat_id):
     with LOCK:
-        return SESSIONS.setdefault(chat_id, {"state": "phone", "phone": None})
+        return SESSIONS.setdefault(chat_id, {"state": "phone", "phone": None, "amount_msg_id": None})
 
 
 def amount_keyboard():
@@ -80,11 +80,15 @@ def progress_text(done, n):
     filled = round(done / n * 10)
     bar = "█" * filled + "░" * (10 - filled)
     pct = round(done / n * 100)
-    return f"🔥 BOOMBING START 🔥\n\n⏳ {done}/{n}  {bar}  {pct}%\n{FOOTER}"
+    return f"🔥 BOOMBING START 🔥\n\n⏳ {done}/{n}  {bar}  {pct}%\n\n{FOOTER}"
 
 
-def run_loop(chat_id, phone, n):
-    mid = send_msg(chat_id, progress_text(0, n))
+def run_loop(chat_id, phone, n, mid):
+    if mid:
+        edit_msg(chat_id, mid, progress_text(0, n))
+    else:
+        mid = send_msg(chat_id, progress_text(0, n))
+
     for i in range(1, n + 1):
         status = post_otp(phone)
         if status == 429:
@@ -98,26 +102,27 @@ def run_loop(chat_id, phone, n):
             time.sleep(0.3)
 
 
-def start_loop(chat_id, phone, n):
+def start_loop(chat_id, phone, n, mid):
     with LOCK:
         s = SESSIONS.get(chat_id)
         if s and s.get("state") == "running":
             return False
         if s:
             s["state"] = "running"
-    threading.Thread(target=_loop_wrapper, args=(chat_id, phone, n), daemon=True).start()
+    threading.Thread(target=_loop_wrapper, args=(chat_id, phone, n, mid), daemon=True).start()
     return True
 
 
-def _loop_wrapper(chat_id, phone, n):
+def _loop_wrapper(chat_id, phone, n, mid):
     try:
-        run_loop(chat_id, phone, n)
+        run_loop(chat_id, phone, n, mid)
     finally:
         with LOCK:
             s = SESSIONS.get(chat_id)
             if s:
                 s["state"] = "phone"
                 s["phone"] = None
+                s["amount_msg_id"] = None
 
 
 def handle_message(msg):
@@ -129,6 +134,7 @@ def handle_message(msg):
         with LOCK:
             s["state"] = "phone"
             s["phone"] = None
+            s["amount_msg_id"] = None
         send_msg(chat_id, f"{PROMPT}\n\n{FOOTER}")
         return
 
@@ -145,32 +151,37 @@ def handle_message(msg):
         with LOCK:
             s["phone"] = digits
             s["state"] = "amount"
-        send_msg(
+        mid = send_msg(
             chat_id,
-            f"নম্বর: {digits}\nAMOUNT\n{FOOTER}",
+            f"নম্বর: {digits}\nAMOUNT\n\n{FOOTER}",
             reply_markup=amount_keyboard(),
         )
+        with LOCK:
+            s["amount_msg_id"] = mid
         return
 
     if state == "amount":
         if not text.isdigit():
-            send_msg(chat_id, f"AMOUNT — বাটন চাপুন\n{FOOTER}", reply_markup=amount_keyboard())
+            send_msg(chat_id, f"AMOUNT — বাটন চাপুন\n\n{FOOTER}", reply_markup=amount_keyboard())
             return
         n = int(text)
         if n < 1 or n > 50:
-            send_msg(chat_id, f"AMOUNT — 1 থেকে 50\n{FOOTER}", reply_markup=amount_keyboard())
+            send_msg(chat_id, f"AMOUNT — 1 থেকে 50\n\n{FOOTER}", reply_markup=amount_keyboard())
             return
         phone = s.get("phone")
+        mid = s.get("amount_msg_id")
         if not phone:
             return
-        if start_loop(chat_id, phone, n):
-            send_msg(chat_id, f"নম্বর: {phone}\nAMOUNT: {n}\n{FOOTER}")
+        if start_loop(chat_id, phone, n, mid):
+            if not mid:
+                send_msg(chat_id, progress_text(0, n))
         return
 
 
 def handle_callback(cb):
     cb_id = cb["id"]
     chat_id = cb["message"]["chat"]["id"]
+    mid = cb["message"]["message_id"]
     data = cb.get("data", "")
     s = session(chat_id)
 
@@ -184,8 +195,7 @@ def handle_callback(cb):
             return
         answer_cb(cb_id)
         phone = s["phone"]
-        if start_loop(chat_id, phone, n):
-            send_msg(chat_id, f"নম্বর: {phone}\nAMOUNT: {n}\n{FOOTER}")
+        start_loop(chat_id, phone, n, mid)
         return
 
     answer_cb(cb_id)
